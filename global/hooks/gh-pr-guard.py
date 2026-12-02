@@ -38,6 +38,7 @@ And ignores:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -329,6 +330,25 @@ def _commit_entries_for_body(cwd: str | None, base_name: str | None = None) -> l
     return [(head, subject)]
 
 
+PR_TEXT_LIMIT = 65536
+
+
+def _overflow_manifest(entries: list[tuple[str, str]]) -> tuple[str, list[str]]:
+    """Derive both the body index and its continuation comments from git."""
+    rows = [f"{sha} {subject}\n" for sha, subject in entries]
+    listing = "".join(rows)
+    if len(listing) <= PR_TEXT_LIMIT:
+        return "", []
+    digest = hashlib.sha256(listing.encode()).hexdigest()
+    marker = f"<!-- dev-rules:commit-list:v1:{digest}"
+    chunks = [listing[i:i + 60000] for i in range(0, len(listing), 60000)]
+    comments = [f"{marker}:{i}/{len(chunks)} -->\n```text\n{chunk}\n```"
+                for i, chunk in enumerate(chunks, 1)]
+    index = (f"{marker} -->\n完整提交清单见本 PR 的 {len(chunks)} 条续页。\n```text\n"
+             + "\n".join(sha for sha, _ in entries) + "\n```")
+    return index, comments
+
+
 def validate_body_text(
     body: str,
     *,
@@ -339,6 +359,8 @@ def validate_body_text(
     require_commit_refs: bool = True,
 ) -> list[str]:
     errors: list[str] = []
+    if len(body) > PR_TEXT_LIMIT:
+        errors.append("PR body 超过 GitHub 的 65536 字符上限。")
     if not body.strip():
         errors.append("PR body 不能为空。")
     elif not _looks_chinese(body):
@@ -361,7 +383,10 @@ def validate_body_text(
             for sha, subject in entries
             if subject and subject not in body
         ]
-        if missing_subjects:
+        index, _ = _overflow_manifest(entries)
+        section = re.search(r"(?ms)^## 提交[ \t]*\n(.*?)(?=^## |\Z)", body)
+        indexed = bool(index and section and index in section.group(1))
+        if missing_subjects and not indexed:
             preview = "；".join(missing_subjects[:5])
             more = "" if len(missing_subjects) <= 5 else f" 等 {len(missing_subjects)} 个"
             errors.append(
@@ -793,6 +818,16 @@ def _self_test() -> int:
     if not _contains_gh_pr_merge("gh -R owner/repo pr merge 1"):
         failures.append("gh -R owner/repo pr merge should be detected")
     failures.extend(_self_test_merge_authorization())
+    long_entries = [("a123456", "甲" * 33000), ("b123456", "乙" * 33000)]
+    index, pages = _overflow_manifest(long_entries)
+    header = "## 摘要\n用于验证大型拉取请求在超出长度限制后仍然保留完整提交清单。\n## 风险\n## 验证\n## 提交\n"
+    def errors_for(idx, entries):
+        return validate_body_text(header + idx + "\n最新提交：a123456", commit_entries=entries, head_short="a123456")
+    if (errors_for(index, long_entries) or not errors_for(index.replace("b123456", ""), long_entries)
+            or not errors_for(index, [("a123456", "changed"), long_entries[1]])
+            or len(pages) != 2 or any(len(page) > PR_TEXT_LIMIT for page in pages)
+            or _overflow_manifest([("abc", "short")]) != ("", [])):
+        failures.append("overflow manifest integrity, completeness or size check failed")
     tokens = _segment_tokens("FOO=bar gh pr create --body '摘要：中文说明足够长。风险：低。验证：已跑。提交：abc1234'")
     if not _is_gh_pr(tokens, "create"):
         failures.append("env-prefixed gh pr create tokenization failed")
